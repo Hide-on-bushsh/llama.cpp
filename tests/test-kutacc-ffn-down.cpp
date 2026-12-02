@@ -245,7 +245,7 @@ static void * find_symbol(void * handle, const char * needle) {
 }
 
 // print exported symbol names that contain substr (diagnostics for KUPL init)
-static std::vector<std::string> list_symbols(void * handle, const char * substr, size_t max_names) {
+[[maybe_unused]] static std::vector<std::string> list_symbols(void * handle, const char * substr, size_t max_names) {
     std::vector<std::string> names;
     struct link_map * lm = nullptr;
     if (dlinfo(handle, RTLD_DI_LINKMAP, &lm) != 0 || lm == nullptr) {
@@ -291,9 +291,6 @@ static bool load_kutacc(const std::string & path, kutacc_api & api) {
         void * via_dlsym = dlsym(lib, "_ZN6kutacc14get_thread_numEv");
         std::fprintf(stderr, "dbg: get_thread_num scan=%p dlsym=%p\n",
                      (void *) api.get_thread_num, via_dlsym);
-        for (const std::string & name : list_symbols(lib, "get_thread_num", 8)) {
-            std::fprintf(stderr, "dbg: candidate %s\n", name.c_str());
-        }
     }
 
     const bool ok = api.get_thread_num && api.global_parallel_launch && api.parallel_for && api.s8_gemm_pack &&
@@ -627,7 +624,30 @@ int main(int argc, char ** argv) {
     }
     stage("kutacc: loaded");
 
-    const int64_t n_threads = api.get_thread_num();
+    // ask libkupl directly: kutacc reserves one executor for the calling thread
+    int (* kupl_num_executors)() = nullptr;
+    {
+        void * kupl = dlopen("libkupl.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (kupl == nullptr) {
+            kupl = dlopen("libkupl.so", RTLD_NOW | RTLD_GLOBAL);
+        }
+        if (kupl != nullptr) {
+            kupl_num_executors = (int (*)()) dlsym(kupl, "kupl_get_num_executors");
+        }
+        std::fprintf(stderr, "dbg: kupl_get_num_executors=%d (%s)\n",
+                     kupl_num_executors != nullptr ? kupl_num_executors() : -1,
+                     kupl != nullptr ? "libkupl loaded" : "libkupl not found");
+    }
+
+    int64_t n_threads = api.get_thread_num();
+    if (n_threads <= 0 && kupl_num_executors != nullptr) {
+        const int n = kupl_num_executors();
+        if (n > 0) {
+            n_threads = n - 1;
+        }
+    }
+    std::fprintf(stderr, "dbg: kutacc thread_num=%lld, used=%lld\n",
+                 (long long) api.get_thread_num(), (long long) n_threads);
     stage("kutacc: thread_num read");
 
     if (!a.tiling_explicit) {
