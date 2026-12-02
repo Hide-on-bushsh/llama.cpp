@@ -129,6 +129,8 @@ struct symbol_search {
     const char * needle;
     void * found;
     ElfW(Addr) base;
+    std::vector<std::string> * names;
+    size_t max_names;
 };
 
 static int find_symbol_cb(struct dl_phdr_info * info, size_t, void * data) {
@@ -217,8 +219,14 @@ static int find_symbol_cb(struct dl_phdr_info * info, size_t, void * data) {
             if (ELF64_ST_TYPE(syms[s].st_info) != STT_FUNC) continue;
             if (syms[s].st_name >= strsz) continue;
             if (std::strstr(strs + syms[s].st_name, st->needle) != nullptr) {
-                st->found = (void *) (info->dlpi_addr + syms[s].st_value);
-                return 1;
+                if (st->names != nullptr) {
+                    if (st->names->size() < st->max_names) {
+                        st->names->push_back(strs + syms[s].st_name);
+                    }
+                } else {
+                    st->found = (void *) (info->dlpi_addr + syms[s].st_value);
+                    return 1;
+                }
             }
         }
         return 0;
@@ -231,9 +239,21 @@ static void * find_symbol(void * handle, const char * needle) {
     if (dlinfo(handle, RTLD_DI_LINKMAP, &lm) != 0 || lm == nullptr) {
         return nullptr;
     }
-    symbol_search st = { needle, nullptr, lm->l_addr };
+    symbol_search st = { needle, nullptr, lm->l_addr, nullptr, 0 };
     dl_iterate_phdr(find_symbol_cb, &st);
     return st.found;
+}
+
+// print exported symbol names that contain substr (diagnostics for KUPL init)
+static std::vector<std::string> list_symbols(void * handle, const char * substr, size_t max_names) {
+    std::vector<std::string> names;
+    struct link_map * lm = nullptr;
+    if (dlinfo(handle, RTLD_DI_LINKMAP, &lm) != 0 || lm == nullptr) {
+        return names;
+    }
+    symbol_search st = { substr, nullptr, lm->l_addr, &names, max_names };
+    dl_iterate_phdr(find_symbol_cb, &st);
+    return names;
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +290,14 @@ static bool load_kutacc(const std::string & path, kutacc_api & api) {
                     api.s8_s8_gemm_bf16_dq && api.quant;
     if (!ok) {
         std::fprintf(stderr, "failed to resolve kutacc symbols in %s\n", path.c_str());
+        std::fprintf(stderr, "exported names containing 'gemm' (first 40):\n");
+        for (const std::string & name : list_symbols(lib, "gemm", 40)) {
+            std::fprintf(stderr, "  %s\n", name.c_str());
+        }
+        std::fprintf(stderr, "exported names containing 'quant' (first 20):\n");
+        for (const std::string & name : list_symbols(lib, "quant", 20)) {
+            std::fprintf(stderr, "  %s\n", name.c_str());
+        }
         std::fprintf(stderr, "check with: nm -D %s | c++filt | grep -E 's8_gemm_pack|s8_s8_gemm_bf16_dq|quant'\n",
                      path.c_str());
         return false;
@@ -596,6 +624,8 @@ int main(int argc, char ** argv) {
         if (!auto_tiling(N, K, n_threads, a.tile_n, a.tile_k)) {
             std::fprintf(stderr, "no tiling with (N/tile_n)*(K/tile_k) == %lld for N=%lld K=%lld\n",
                          (long long) n_threads, (long long) N, (long long) K);
+            std::fprintf(stderr, "the kernel runs exactly one block per executor, so KUPL_EXECUTOR_COUNT must be "
+                                 "a product of divisors of N and K (try 16, 32 or 64 here, not 38)\n");
             return 1;
         }
         std::printf("tiling      : auto tile_n=%lld tile_k=%lld\n", (long long) a.tile_n, (long long) a.tile_k);
