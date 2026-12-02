@@ -286,6 +286,16 @@ static bool load_kutacc(const std::string & path, kutacc_api & api) {
     api.s8_s8_gemm_bf16_dq  = (decltype(api.s8_s8_gemm_bf16_dq))  find_symbol(lib, "18s8_s8_gemm_bf16_dqE");
     api.quant               = (decltype(api.quant))               find_symbol(lib, "5quantE");
 
+    // the ELF scan and dlsym must agree; a mismatch means the scan picked a wrong address
+    {
+        void * via_dlsym = dlsym(lib, "_ZN6kutacc14get_thread_numEv");
+        std::fprintf(stderr, "dbg: get_thread_num scan=%p dlsym=%p\n",
+                     (void *) api.get_thread_num, via_dlsym);
+        for (const std::string & name : list_symbols(lib, "get_thread_num", 8)) {
+            std::fprintf(stderr, "dbg: candidate %s\n", name.c_str());
+        }
+    }
+
     const bool ok = api.get_thread_num && api.global_parallel_launch && api.parallel_for && api.s8_gemm_pack &&
                     api.s8_s8_gemm_bf16_dq && api.quant;
     if (!ok) {
