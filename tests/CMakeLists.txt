@@ -385,6 +385,10 @@ else()
 endif()
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
+
+# Kunpeng gate test: one ffn_down matmul through a dynamically loaded Kutacc.
+# Not registered as a ctest because it needs an external GGUF model.
+llama_build(test-kutacc-ffn-down.cpp LINK ggml ${CMAKE_DL_LIBS})
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
