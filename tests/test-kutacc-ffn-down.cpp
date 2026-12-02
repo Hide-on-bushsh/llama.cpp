@@ -92,6 +92,35 @@ static double median(std::vector<double> v) {
     return v[v.size() / 2];
 }
 
+static void stage(const char * msg) {
+    std::fprintf(stderr, "[stage] %s\n", msg);
+    std::fflush(stderr);
+}
+
+// same default heuristic as the sglang tiling table: split_n * split_k == threads,
+// tile_k closest to 2048, then the largest tile_n
+static bool auto_tiling(int64_t n, int64_t k, int64_t threads, int64_t & tile_n, int64_t & tile_k) {
+    bool found = false;
+    int64_t best_dk = 0, best_tn = 0, best_tk = 0;
+    for (int64_t tk = 4; tk <= k; tk += 4) {
+        if (k % tk != 0) continue;
+        for (int64_t tn = 32; tn <= n; tn += 4) {
+            if (n % tn != 0) continue;
+            if ((n / tn) * (k / tk) != threads) continue;
+            const int64_t dk = std::llabs(tk - 2048);
+            if (!found || dk < best_dk || (dk == best_dk && tn > best_tn)) {
+                found = true;
+                best_dk = dk;
+                best_tn = tn;
+                best_tk = tk;
+            }
+        }
+    }
+    tile_n = best_tn;
+    tile_k = best_tk;
+    return found;
+}
+
 // ---------------------------------------------------------------------------
 // dlopen symbol lookup for C++ mangled exports
 // ---------------------------------------------------------------------------
@@ -105,6 +134,19 @@ struct symbol_search {
 static int find_symbol_cb(struct dl_phdr_info * info, size_t, void * data) {
     symbol_search * st = (symbol_search *) data;
     if (info->dlpi_addr != st->base) return 0;
+
+    ElfW(Addr) lo = ~(ElfW(Addr)) 0;
+    ElfW(Addr) hi = 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) & ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD) continue;
+        const ElfW(Addr) a = info->dlpi_addr + ph.p_vaddr;
+        lo = std::min(lo, a);
+        hi = std::max(hi, a + ph.p_memsz);
+    }
+    auto in_range = [&](ElfW(Addr) p, size_t sz) {
+        return p >= lo && p <= hi && sz <= hi - p;
+    };
 
     for (int i = 0; i < info->dlpi_phnum; ++i) {
         const ElfW(Phdr) & ph = info->dlpi_phdr[i];
@@ -125,32 +167,54 @@ static int find_symbol_cb(struct dl_phdr_info * info, size_t, void * data) {
         }
         if (!symtab || !strtab) return 0;
 
+        // ld.so relocates the DT_* pointers in most cases; normalize offsets
+        // in case the dynamic section still holds load-bias relative values
+        auto fix_ptr = [&](ElfW(Addr) p) -> ElfW(Addr) {
+            return (p != 0 && p < st->base) ? p + st->base : p;
+        };
+        symtab  = fix_ptr(symtab);
+        strtab  = fix_ptr(strtab);
+        hash    = fix_ptr(hash);
+        gnuhash = fix_ptr(gnuhash);
+
         size_t nsym = 0;
-        if (hash) {
+        if (hash && in_range(hash, 2 * sizeof(uint32_t))) {
             nsym = ((const uint32_t *) hash)[1];
-        } else if (gnuhash) {
+        } else if (gnuhash && in_range(gnuhash, 4 * sizeof(uint32_t))) {
             const uint32_t * g = (const uint32_t *) gnuhash;
             const uint32_t nbuckets = g[0];
             const uint32_t symoffset = g[1];
             const uint32_t bloom_size = g[2];
+            if (!in_range(gnuhash, (size_t) (4 + bloom_size + nbuckets) * sizeof(uint32_t))) {
+                return 0;
+            }
             const uint32_t * buckets = g + 4 + bloom_size;
             const uint32_t * chain = buckets + nbuckets;
             size_t last = symoffset;
             for (uint32_t b = 0; b < nbuckets; ++b) {
                 uint32_t idx = buckets[b];
                 if (idx < symoffset) continue;
-                while (!(chain[idx - symoffset] & 1u)) ++idx;
+                while (idx < (1u << 20) && in_range((ElfW(Addr)) &chain[idx - symoffset], sizeof(uint32_t)) &&
+                       !(chain[idx - symoffset] & 1u)) {
+                    ++idx;
+                }
                 last = std::max(last, (size_t) idx);
             }
             nsym = last + 1;
         } else {
             return 0;
         }
+        nsym = std::min<size_t>(nsym, 1u << 20);
 
         const ElfW(Sym) * syms = (const ElfW(Sym) *) symtab;
         const char * strs = (const char *) strtab;
+        if (!in_range(symtab, sizeof(ElfW(Sym))) || !in_range(strtab, strsz)) {
+            return 0;
+        }
         for (size_t s = 0; s < nsym; ++s) {
+            if (!in_range(symtab + s * sizeof(ElfW(Sym)), sizeof(ElfW(Sym)))) break;
             if (syms[s].st_shndx == SHN_UNDEF) continue;
+            if (ELF64_ST_TYPE(syms[s].st_info) != STT_FUNC) continue;
             if (syms[s].st_name >= strsz) continue;
             if (std::strstr(strs + syms[s].st_name, st->needle) != nullptr) {
                 st->found = (void *) (info->dlpi_addr + syms[s].st_value);
@@ -277,8 +341,9 @@ struct args {
     std::string tensor = "blk.0.ffn_down.weight";
     std::string kutacc = "libkutacc.so";
     int64_t m = 750;
-    int64_t tile_n = 128;
-    int64_t tile_k = 512;
+    int64_t tile_n = 0;
+    int64_t tile_k = 0;
+    bool tiling_explicit = false;
     int threads = 38;
     int reps = 20;
 };
@@ -303,8 +368,10 @@ static bool parse_args(int argc, char ** argv, args & a) {
             a.m = std::atoll(next("--tokens"));
         } else if (k == "--tile-n") {
             a.tile_n = std::atoll(next("--tile-n"));
+            a.tiling_explicit = true;
         } else if (k == "--tile-k") {
             a.tile_k = std::atoll(next("--tile-k"));
+            a.tiling_explicit = true;
         } else if (k == "--threads") {
             a.threads = std::atoi(next("--threads"));
         } else if (k == "--reps") {
@@ -320,6 +387,10 @@ static bool parse_args(int argc, char ** argv, args & a) {
     }
     if (a.model.empty()) {
         std::fprintf(stderr, "missing -m MODEL.gguf\n");
+        return false;
+    }
+    if ((a.tile_n <= 0) != (a.tile_k <= 0)) {
+        std::fprintf(stderr, "give both --tile-n and --tile-k, or neither for the auto plan\n");
         return false;
     }
     return true;
@@ -373,9 +444,8 @@ int main(int argc, char ** argv) {
     const int64_t K = ne[0]; // input features, contiguous in the GGUF tensor
     const int64_t N = ne[1]; // output features
     const int64_t M = a.m;
-    if (K % 32 != 0 || K % a.tile_n != 0 || K % a.tile_k != 0 || N % a.tile_n != 0) {
-        std::fprintf(stderr, "bad shape/tiling: N=%lld K=%lld tile_n=%lld tile_k=%lld\n",
-                     (long long) N, (long long) K, (long long) a.tile_n, (long long) a.tile_k);
+    if (K % 32 != 0) {
+        std::fprintf(stderr, "bad shape: K=%lld is not a multiple of 32\n", (long long) K);
         return 1;
     }
     if ((size_t) (N * K / 32 * 34) != bytes) {
@@ -451,6 +521,7 @@ int main(int argc, char ** argv) {
     }
 
     // ---- path A: ggml Q8_0 mul_mat ----
+    stage("ggml baseline: create graph");
     struct ggml_init_params ip = { /*mem_size=*/ 64 * 1024 * 1024, /*mem_buffer=*/ nullptr,
                                    /*no_alloc=*/ true };
     struct ggml_context * ctx = ggml_init(ip);
@@ -482,6 +553,7 @@ int main(int argc, char ** argv) {
 
     ggml_backend_tensor_set(src0, raw.data(), 0, bytes);
     ggml_backend_tensor_set(src1, x.data(), 0, x.size() * sizeof(float));
+    stage("ggml baseline: compute");
 
     std::vector<float> y_ref((size_t) M * N);
 
@@ -504,17 +576,36 @@ int main(int argc, char ** argv) {
     if (a.threads != 32) {
         run_ggml(32, &t_ggml_32);
     }
+    stage("ggml baseline: done");
     ggml_backend_buffer_free(buf);
     ggml_backend_free(backend);
     ggml_free(ctx);
 
     // ---- path B: kutacc int8 SME GEMM ----
+    stage("kutacc: dlopen");
     kutacc_api api;
     if (!load_kutacc(a.kutacc, api)) {
         return 1;
     }
+    stage("kutacc: loaded");
 
     const int64_t n_threads = api.get_thread_num();
+    stage("kutacc: thread_num read");
+
+    if (!a.tiling_explicit) {
+        if (!auto_tiling(N, K, n_threads, a.tile_n, a.tile_k)) {
+            std::fprintf(stderr, "no tiling with (N/tile_n)*(K/tile_k) == %lld for N=%lld K=%lld\n",
+                         (long long) n_threads, (long long) N, (long long) K);
+            return 1;
+        }
+        std::printf("tiling      : auto tile_n=%lld tile_k=%lld\n", (long long) a.tile_n, (long long) a.tile_k);
+    }
+    if (K % a.tile_k != 0 || N % a.tile_n != 0) {
+        std::fprintf(stderr, "bad tiling: N=%lld K=%lld tile_n=%lld tile_k=%lld\n",
+                     (long long) N, (long long) K, (long long) a.tile_n, (long long) a.tile_k);
+        return 1;
+    }
+
     const int64_t n_blocks = (N / a.tile_n) * (K / a.tile_k);
     std::printf("kutacc      : %lld executors, %lld blocks (tile %lld x %lld), thread_num == blocks: %s\n",
                 (long long) n_threads, (long long) n_blocks, (long long) a.tile_n, (long long) a.tile_k,
