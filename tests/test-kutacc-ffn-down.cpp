@@ -449,6 +449,39 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "WARNING: OMP_NUM_THREADS is set, unset it before the run\n");
     }
 
+    // load kutacc before ggml: KUPL sizes its executor pool at load time, and ggml's
+    // OpenMP initialization changes that state (kupl_get_num_executors() drops to 1)
+    stage("kutacc: dlopen (before ggml init)");
+    kutacc_api api;
+    if (!load_kutacc(a.kutacc, api)) {
+        return 1;
+    }
+
+    int (* kupl_num_executors)() = nullptr;
+    {
+        void * kupl = dlopen("libkupl.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (kupl == nullptr) {
+            kupl = dlopen("libkupl.so", RTLD_NOW | RTLD_GLOBAL);
+        }
+        if (kupl != nullptr) {
+            kupl_num_executors = (int (*)()) dlsym(kupl, "kupl_get_num_executors");
+        }
+        std::fprintf(stderr, "dbg: kupl_get_num_executors=%d (%s)\n",
+                     kupl_num_executors != nullptr ? kupl_num_executors() : -1,
+                     kupl != nullptr ? "libkupl loaded" : "libkupl not found");
+    }
+
+    int64_t n_threads = api.get_thread_num();
+    if (n_threads <= 0 && kupl_num_executors != nullptr) {
+        // kutacc reserves one executor for the calling thread
+        const int n = kupl_num_executors();
+        if (n > 0) {
+            n_threads = n - 1;
+        }
+    }
+    std::fprintf(stderr, "dbg: kutacc thread_num=%lld, used=%lld\n",
+                 (long long) api.get_thread_num(), (long long) n_threads);
+
     // ---- read the Q8_0 tensor straight from the GGUF file ----
     struct gguf_init_params gp = { /*no_alloc=*/ true, /*ctx=*/ nullptr };
     struct gguf_context * gctx = gguf_init_from_file(a.model.c_str(), gp);
@@ -617,37 +650,6 @@ int main(int argc, char ** argv) {
     ggml_free(ctx);
 
     // ---- path B: kutacc int8 SME GEMM ----
-    stage("kutacc: dlopen");
-    kutacc_api api;
-    if (!load_kutacc(a.kutacc, api)) {
-        return 1;
-    }
-    stage("kutacc: loaded");
-
-    // ask libkupl directly: kutacc reserves one executor for the calling thread
-    int (* kupl_num_executors)() = nullptr;
-    {
-        void * kupl = dlopen("libkupl.so.1", RTLD_NOW | RTLD_GLOBAL);
-        if (kupl == nullptr) {
-            kupl = dlopen("libkupl.so", RTLD_NOW | RTLD_GLOBAL);
-        }
-        if (kupl != nullptr) {
-            kupl_num_executors = (int (*)()) dlsym(kupl, "kupl_get_num_executors");
-        }
-        std::fprintf(stderr, "dbg: kupl_get_num_executors=%d (%s)\n",
-                     kupl_num_executors != nullptr ? kupl_num_executors() : -1,
-                     kupl != nullptr ? "libkupl loaded" : "libkupl not found");
-    }
-
-    int64_t n_threads = api.get_thread_num();
-    if (n_threads <= 0 && kupl_num_executors != nullptr) {
-        const int n = kupl_num_executors();
-        if (n > 0) {
-            n_threads = n - 1;
-        }
-    }
-    std::fprintf(stderr, "dbg: kutacc thread_num=%lld, used=%lld\n",
-                 (long long) api.get_thread_num(), (long long) n_threads);
     stage("kutacc: thread_num read");
 
     if (!a.tiling_explicit) {
