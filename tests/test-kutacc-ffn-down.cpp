@@ -381,6 +381,7 @@ struct args {
     bool tiling_explicit = false;
     int threads = 38;
     int reps = 20;
+    bool no_kutacc = false;
 };
 
 static bool parse_args(int argc, char ** argv, args & a) {
@@ -411,9 +412,11 @@ static bool parse_args(int argc, char ** argv, args & a) {
             a.threads = std::atoi(next("--threads"));
         } else if (k == "--reps") {
             a.reps = std::atoi(next("--reps"));
+        } else if (k == "--no-kutacc") {
+            a.no_kutacc = true;
         } else if (k == "-h" || k == "--help") {
             std::printf("usage: %s -m MODEL.gguf [-t TENSOR] [--kutacc LIB] [-M TOKENS] "
-                        "[--tile-n N] [--tile-k K] [--threads N] [--reps N]\n", argv[0]);
+                        "[--tile-n N] [--tile-k K] [--threads N] [--reps N] [--no-kutacc]\n", argv[0]);
             std::exit(0);
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", k.c_str());
@@ -451,36 +454,40 @@ int main(int argc, char ** argv) {
 
     // load kutacc before ggml: KUPL sizes its executor pool at load time, and ggml's
     // OpenMP initialization changes that state (kupl_get_num_executors() drops to 1)
-    stage("kutacc: dlopen (before ggml init)");
-    kutacc_api api;
-    if (!load_kutacc(a.kutacc, api)) {
-        return 1;
-    }
+    kutacc_api api = {};
+    int64_t n_threads = 0;
 
-    int (* kupl_num_executors)() = nullptr;
-    {
-        void * kupl = dlopen("libkupl.so.1", RTLD_NOW | RTLD_GLOBAL);
-        if (kupl == nullptr) {
-            kupl = dlopen("libkupl.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!a.no_kutacc) {
+        stage("kutacc: dlopen (before ggml init)");
+        if (!load_kutacc(a.kutacc, api)) {
+            return 1;
         }
-        if (kupl != nullptr) {
-            kupl_num_executors = (int (*)()) dlsym(kupl, "kupl_get_num_executors");
-        }
-        std::fprintf(stderr, "dbg: kupl_get_num_executors=%d (%s)\n",
-                     kupl_num_executors != nullptr ? kupl_num_executors() : -1,
-                     kupl != nullptr ? "libkupl loaded" : "libkupl not found");
-    }
 
-    int64_t n_threads = api.get_thread_num();
-    if (n_threads <= 0 && kupl_num_executors != nullptr) {
-        // kutacc reserves one executor for the calling thread
-        const int n = kupl_num_executors();
-        if (n > 0) {
-            n_threads = n - 1;
+        int (* kupl_num_executors)() = nullptr;
+        {
+            void * kupl = dlopen("libkupl.so.1", RTLD_NOW | RTLD_GLOBAL);
+            if (kupl == nullptr) {
+                kupl = dlopen("libkupl.so", RTLD_NOW | RTLD_GLOBAL);
+            }
+            if (kupl != nullptr) {
+                kupl_num_executors = (int (*)()) dlsym(kupl, "kupl_get_num_executors");
+            }
+            std::fprintf(stderr, "dbg: kupl_get_num_executors=%d (%s)\n",
+                         kupl_num_executors != nullptr ? kupl_num_executors() : -1,
+                         kupl != nullptr ? "libkupl loaded" : "libkupl not found");
         }
+
+        n_threads = api.get_thread_num();
+        if (n_threads <= 0 && kupl_num_executors != nullptr) {
+            // kutacc reserves one executor for the calling thread
+            const int n = kupl_num_executors();
+            if (n > 0) {
+                n_threads = n - 1;
+            }
+        }
+        std::fprintf(stderr, "dbg: kutacc thread_num=%lld, used=%lld\n",
+                     (long long) api.get_thread_num(), (long long) n_threads);
     }
-    std::fprintf(stderr, "dbg: kutacc thread_num=%lld, used=%lld\n",
-                 (long long) api.get_thread_num(), (long long) n_threads);
 
     // ---- read the Q8_0 tensor straight from the GGUF file ----
     struct gguf_init_params gp = { /*no_alloc=*/ true, /*ctx=*/ nullptr };
@@ -648,6 +655,13 @@ int main(int argc, char ** argv) {
     ggml_backend_buffer_free(buf);
     ggml_backend_free(backend);
     ggml_free(ctx);
+
+    if (a.no_kutacc) {
+        const double ms = median(t_ggml_38);
+        std::printf("ggml only   : t=%d median %.3f ms, %.1f GFLOP/s\n",
+                    a.threads, ms, 2.0 * (double) M * N * K / (ms * 1e6));
+        return 0;
+    }
 
     // ---- path B: kutacc int8 SME GEMM ----
     stage("kutacc: thread_num read");
