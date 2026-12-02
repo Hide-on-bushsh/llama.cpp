@@ -515,16 +515,16 @@ int main(int argc, char ** argv) {
     }
 
     const int64_t n_threads = api.get_thread_num();
-    const int64_t blocks = (N / a.tile_n) * (K / a.tile_k);
+    const int64_t n_blocks = (N / a.tile_n) * (K / a.tile_k);
     std::printf("kutacc      : %lld executors, %lld blocks (tile %lld x %lld), thread_num == blocks: %s\n",
-                (long long) n_threads, (long long) blocks, (long long) a.tile_n, (long long) a.tile_k,
-                n_threads == blocks ? "yes" : "NO");
+                (long long) n_threads, (long long) n_blocks, (long long) a.tile_n, (long long) a.tile_k,
+                n_threads == n_blocks ? "yes" : "NO");
 
-    if (n_threads != blocks) {
+    if (n_threads != n_blocks) {
         std::fprintf(stderr,
                      "kutacc GEMM requires KUPL_EXECUTOR_COUNT == %lld for this tiling "
                      "(N/tile_n)*(K/tile_k); the kernel computes exactly one block per executor\n",
-                     (long long) blocks);
+                     (long long) n_blocks);
         return 2;
     }
 
